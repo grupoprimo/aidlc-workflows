@@ -17,6 +17,7 @@ output_schema:
   scanned_files: string[]
   questions_file: string
   findings_count: integer
+  message: string
 timeout_seconds: 300
 ---
 
@@ -111,8 +112,17 @@ remain claim text: a definition cannot interrupt a paragraph, and a nested
 ordered list not starting at `1` cannot interrupt it either.
 
 Accepted assumptions use the same parser-backed claim blocks within
-`## Assumption Confirmation`. Only list-item entries carrying `[assumption]`
-count; the two fixed option lines and `[Answer]:` are scaffolding. Wrapped or
+`## Assumption Confirmation`. Every block inside a list item there that shows
+text of its own is an entry, with or without `[assumption]`: the heading says
+what the entries are. A block shows no text of its own, and accepts nothing,
+when its visible text is empty once the list marker, the source tags and full
+stops at the end are taken out (its words all in an HTML comment or a hidden
+element, for example). A paragraph, a table row or code outside a list item is
+not an entry. The two fixed option lines and `[Answer]:` are scaffolding. An entry accepts a
+retained assumption when the two texts are equal once the list marker and the
+source tags are taken out; letter case, runs of whitespace and full stops at
+the end are not compared, and everything else is: other punctuation, emphasis
+and code marks, typographic characters and the words. Wrapped or
 lazy-continuation text belongs to the whole entry, so a shorter confirmation
 cannot accept a longer retained assumption.
 
@@ -126,3 +136,8 @@ through.
 Emits `SENSOR_FAILED` and writes detail listing missing sections, untagged
 claim blocks, unresolved source ids, misplaced assumption tags, or an
 unconfirmed assumption set.
+
+A failing result also carries one `message` sentence with the fix its
+findings ask for where the check itself settles it: prefix an assumption or
+open question with `[assumption]`. The findings stay spelled as before beside
+it.

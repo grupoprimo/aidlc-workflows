@@ -46,11 +46,20 @@
 // zero-Unit directive selects construction/code-generation. Step 4 dispatches
 // carry that choice explicitly as `AIDLC-UNIT: <unit>` or
 // `AIDLC-STAGE: code-generation`, plus the exact `AIDLC-TESTING-CONTRACT`
-// marker. The selected target must have a non-empty plan and test instructions,
+// marker, except where the developer's start hands it the plan
+// (briefHandedAtStart): there a start naming no target is for the step's one
+// target. The selected target must have a non-empty plan and test instructions,
 // a structured contract matching current memory/scope/strategy/type, an
 // explicit "Approve Plan" answer, and a matching approval fingerprint over
 // those exact bytes. Missing, conflicting, unknown, stale, and
 // post-approval-modified evidence blocks instead of guessing.
+//
+// Where nothing is built at Code Generation, what the person asks for runs on
+// their turn, with a row naming their message and words: a Unit's build whose
+// Code Generation is approved, and the lead's project while its Units wait on
+// the teams (the wait `next` recorded with the board, leadWaitsOnTeams). The
+// agent's own change there waits for their word, refused in one sentence of
+// theirs that names no step.
 //
 // Fail-open outside code-generation: a missing state file, no code-generation
 // stage (active directive or Current Stage) and no explicit plan dispatch,
@@ -92,6 +101,7 @@ import {
   acquireAuditLock,
   type ActiveDirectiveMarker,
   assertNoSymlinkInChainOrThrow,
+  type AuditShardEvent,
   auditBlockField,
   auditFilePath,
   beforeDelimiter,
@@ -99,7 +109,7 @@ import {
   composerProposalPath,
   docsRoot,
   ENGINE_TEXT_DIRS,
-  REQUEST_TEXT_DIR,
+  REQUEST_TEXT_DIRS,
   errorMessage,
   getField,
   GUARD_RECOVERY_ASK_TYPE,
@@ -127,6 +137,7 @@ import {
   plansNamePath,
   readActiveDirectiveMarker,
   readApplicableTeamUnitScopeStamp,
+  readAuditShardEvents,
   readIssuedDirectiveMarker,
   spacesRoot,
   unitMajorConstructionStageSlugs,
@@ -163,9 +174,17 @@ import {
   LOCK_FOLDER_HELD_SAID_KEY,
   lockFolderHeldGoesOnStep,
 } from "../tools/aidlc-lock-line.ts";
-import { mainCheckoutChangeStep, personTurnStands } from "../tools/aidlc-message-store.ts";
+import {
+  mainCheckoutChangeStep,
+  personTurnStands,
+  proveMessage,
+  recordStandingTurnRow,
+  requestMessageStep,
+  standingPersonTurn,
+} from "../tools/aidlc-message-store.ts";
+import { insideProject, mappedRepoTarget } from "../tools/aidlc-workspace-repos.ts";
 import type { planApprovalAskState } from "../tools/aidlc-plan-approval-ask.ts";
-import { aidlcToolInvocation, quoteCommandArgument, runtimeHarnessName } from "../tools/aidlc-runtime-paths.ts";
+import { aidlcDispatcherInvocation, aidlcToolInvocation, bunLaunchOptionWords, quoteCommandArgument, runtimeHarnessName, singleOrSyncUploadLinked } from "../tools/aidlc-runtime-paths.ts";
 import { claimedCheckoutReopens } from "../tools/aidlc-unit-landing.ts";
 import { RECORDABLE_PROJECT_BYPASSES } from "../tools/aidlc-settings.ts";
 import {
@@ -183,12 +202,16 @@ import {
   evaluateCodeGenerationApproval,
   parkedWhereItStands,
   planReviewAppendix,
+  briefHandedAtStart,
+  handedBriefTarget,
+  promptStageMarkers,
   promptTestingContractMarkers,
+  promptUnitMarkers,
   setAsideBuildUnderOff,
   stepNextCommand,
   WORKER_BRIEF_SECTIONS,
 } from "../tools/aidlc-testing-posture.ts";
-import { codexPatchMode, shellPatchPaths } from "./review-freeze-command.ts";
+import { codexPatchMode, RG_SHORT_VALUE_OPTIONS, RG_VALUE_OPTIONS, shellPatchPaths } from "./review-freeze-command.ts";
 import { refuseRuntimeIntegrityViolation } from "./runtime-integrity.ts";
 import { unaskedSystemInstall } from "./system-install.ts";
 
@@ -328,6 +351,75 @@ const ENGINE_QUESTION_OPEN =
 const FINISHED_WORK_WAITS_FOR_THE_PERSON =
   "Not run: this work is finished, and this runs once the person asks for it in this chat. Tell them what it does " +
   "and let them decide.";
+// A Unit's build whose Code Generation is approved: the build stays open
+// until its push or Not now, so its stage still reads Code Generation, with
+// nothing left to approve (unitBuildPastCodeGeneration).
+const UNIT_BUILT_ASKED = "the Unit is built and approved, and its code changes only at the person's word";
+// Some hosts show the refusal to the person as written: where no message of
+// theirs can be named, only their sentence, since the step is theirs.
+const UNIT_BUILT_SENTENCE = "Your Unit is built and approved: its code changes only when you ask for a change.";
+// Where a message of theirs can stand behind a change, the step that names it
+// (`log change`), set where the build is read.
+let unitBuiltSaid: string | null = null;
+const UNIT_CHANGE_OTHERWISE = "tell the person what you would change. It is made once they say so.";
+// An AI-DLC command whose spelling the shell reading refused, in such a build.
+const UNIT_BUILT_ENGINE_SPELLING = "Run AI-DLC's command exactly as the step gives it, as a command of its own (no " +
+  "`cd` before it, no pipe or second command after it).";
+// The lead's project at Code Generation while its Units wait on the teams: the
+// board is the step there, so `next` cannot be the way on (leadWaitsOnTeams).
+const TEAMS_WAIT_ASKED = "the lead's project waits on its Units, and its files change only at the person's word";
+// The wait in the person's own words for the refusal (leadWaitSentence), set where the wait is read.
+let teamsWaitSaid: string | null = null;
+
+// A Unit's build past its approved Code Generation (unitPastCodeGeneration,
+// which `log change` reads too): the build's Unit, or null.
+async function unitBuildPastCodeGeneration(state: string | null): Promise<string | null> {
+  try {
+    const { unitPastCodeGeneration } = await import("../tools/aidlc-unit-teams.ts");
+    return unitPastCodeGeneration(state);
+  } catch {
+    return null;
+  }
+}
+
+// The change the agent named the person's message for (`log change --message
+// <id>`): the newest UNIT_CHANGE_REQUESTED row for this Unit while its message
+// still stands as a request's does (proveMessage), so the next decision of
+// theirs ends it, as for a system install. Ids only; never on an unattended
+// run; a row that cannot be read names nothing.
+function requestedUnitChange(projectDir: string, unit: string): AuditShardEvent | null {
+  if (process.env.AIDLC_UNATTENDED === "1") return null;
+  try {
+    return readAuditShardEvents(projectDir).findLast((row) => {
+      if (row.event !== "UNIT_CHANGE_REQUESTED" || auditBlockField(row.block, "Unit") !== unit) return false;
+      const id = auditBlockField(row.block, "Message Id");
+      return id !== null && "message" in proveMessage(projectDir, id, "request", { request: true });
+    }) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// The lead's project waits on the teams on this state, as its last board
+// recorded it: the wait for the row and the refusal's sentence, or null. Loaded
+// only where no current step names Code Generation.
+async function leadWaitsHere(projectDir: string, state: string | null): Promise<{ field: string; sentence: string } | null> {
+  if (state === null) return null;
+  try {
+    const { leadWaitsOnTeams, leadWaitSentence, waitingField } = await import("../tools/aidlc-unit-teams.ts");
+    const waiting = leadWaitsOnTeams(projectDir, state);
+    return waiting === null ? null : { field: waitingField(waiting), sentence: leadWaitSentence(waiting) };
+  } catch {
+    return null;
+  }
+}
+
+// The person's turn behind what they asked for where nothing is built: their
+// latest turn with no decision after it (the system install's rule), never on
+// an unattended run.
+function personsAskStands(projectDir: string): AuditShardEvent | null {
+  return process.env.AIDLC_UNATTENDED === "1" ? null : standingPersonTurn(projectDir, "plain", { requests: true });
+}
 // Under strict every landing of the stage checks the main checkout against the
 // stage's start (assertAggregateSourceBeforeMerge), so nothing else changes it
 // while a parallel batch is out but the files the person asked to change
@@ -376,7 +468,7 @@ export interface UnitEvidence {
   reviewAppendix?: string;
 }
 
-/** The decision's verdict. `mentioned` carries the explicit marker value(s). */
+/** The decision's verdict. `mentioned` carries the marker value(s), or the handed target where the prompt names none. */
 export interface PlanApprovalVerdict {
   block: boolean;
   mentioned: string[];
@@ -407,40 +499,15 @@ function approvalEvidenceIsCurrent(evidence: UnitEvidence | undefined): boolean 
 
 export { normalizeStageName };
 
-const UNIT_MARKER_RE = /^[ \t]*AIDLC-UNIT[ \t]*:[ \t]*(.*?)[ \t]*$/;
-const STAGE_MARKER_RE = /^[ \t]*AIDLC-STAGE[ \t]*:[ \t]*(.*?)[ \t]*$/;
-
-/**
- * Return the distinct, non-empty target markers in encounter order. Repeated
- * copies of the same marker are harmless (some harnesses carry both task and
- * prompt-template text); different values are ambiguous and block.
- */
-export function promptUnitMarkers(text: string): string[] {
-  const units = new Set<string>();
-  for (const line of text.split(/\r?\n/)) {
-    const marker = line.match(UNIT_MARKER_RE);
-    const unit = marker?.[1].trim() ?? "";
-    if (unit.length > 0) units.add(unit);
-  }
-  return Array.from(units);
-}
-
-export function promptStageMarkers(text: string): string[] {
-  const stages = new Set<string>();
-  for (const line of text.split(/\r?\n/)) {
-    const marker = line.match(STAGE_MARKER_RE);
-    const stage = marker?.[1].trim() ?? "";
-    if (stage.length > 0) stages.add(normalizeStageName(stage));
-  }
-  return Array.from(stages);
-}
+export { promptStageMarkers, promptUnitMarkers };
 
 /**
  * The plan-approval dispatch decision. Pure: no I/O, no environment.
  *
  * Blocks when the dispatch targets the developer agent for code-generation
  * unless the prompt carries exactly one target marker (`AIDLC-UNIT` or the
- * stage-level `AIDLC-STAGE: code-generation`), that marker identifies a known
+ * stage-level `AIDLC-STAGE: code-generation`), or none where `ctx.handed`
+ * names the target the start hands the plan for, that target is a known
  * approval target, and that target has approved plan evidence.
  */
 export function evaluatePlanApprovalDispatch(
@@ -450,6 +517,8 @@ export function evaluatePlanApprovalDispatch(
   ctx: {
     currentStage: string;
     units: UnitEvidence[];
+    /** The target a tool hands the brief for as the developer starts (briefHandedAtStart), when it does. */
+    handed?: string | null;
   },
 ): PlanApprovalVerdict {
   const allow: PlanApprovalVerdict = { block: false, mentioned: [] };
@@ -457,8 +526,15 @@ export function evaluatePlanApprovalDispatch(
   if (subagentType !== GUARDED_AGENT) return allow;
   if (normalizeStageName(ctx.currentStage) !== GUARDED_STAGE) return allow;
 
+  // Where a tool hands the developer its brief as it starts, a message that
+  // names no target is for the step's own, and the brief is the tool's to carry.
+  const handed = ctx.handed;
   const markedUnits = promptUnitMarkers(promptText);
   const markedStages = promptStageMarkers(promptText);
+  if (handed !== undefined && markedUnits.length + markedStages.length === 0) {
+    if (handed === null) markedStages.push(GUARDED_STAGE);
+    else markedUnits.push(handed);
+  }
   const mentioned = [
     ...markedUnits,
     ...markedStages.map((stage) => `stage:${stage}`),
@@ -480,11 +556,12 @@ export function evaluatePlanApprovalDispatch(
   const appendixInBrief =
     target !== undefined && promptCarriesReviewAppendix(promptText, target.reviewAppendix);
   const approved = approvalEvidenceIsCurrent(target);
-  const contractMatches = contractMarkers.length === 1 && contractMarkers[0] === target?.contractHash;
+  const contractMatches = (handed !== undefined && contractMarkers.length === 0) ||
+    (contractMarkers.length === 1 && contractMarkers[0] === target?.contractHash);
   // The marker lines head the brief; alone they hand the developer none of the
   // plan or instructions the approval covers. The brief's own sections, as the
   // brief command prints them, say the brief is there.
-  const briefCarried = promptCarriesBriefSections(promptText);
+  const briefCarried = handed !== undefined || promptCarriesBriefSections(promptText);
   const handoff: HandoffDefect | undefined = target === undefined
     ? "unknown-target"
     : approved && !contractMatches ? "contract" : approved && !briefCarried ? "brief" : undefined;
@@ -769,6 +846,9 @@ function authorityRemedy(
   wayOn: EngineInvocation | null = null,
 ): string {
   if (reason === ENGINE_QUESTION_OPEN) return engineQuestionOpenReason();
+  if (reason === UNIT_BUILT_ASKED) return unitBuiltSaid ?? UNIT_BUILT_SENTENCE;
+  if (reason === UNIT_BUILT_ENGINE_SPELLING) return UNIT_BUILT_ENGINE_SPELLING;
+  if (reason === TEAMS_WAIT_ASKED) return teamsWaitSaid ?? reason;
   if (reason === PLAN_APPROVAL_ASK_OPEN) {
     // The question is still open, so only an approval of these exact files is
     // the person's approval; any other answer they gave is carried out by `next`.
@@ -816,7 +896,10 @@ function authorityBlockReason(
   if (reason === SWARM_MAIN_CHECKOUT_HELD) {
     return `${authorityRemedy(reason, standing)} ${heldWayOn ?? SWARM_MAIN_CHECKOUT_LATER}`;
   }
-  if (reason === ENGINE_QUESTION_OPEN || reason === PLAN_APPROVAL_ASK_OPEN) {
+  if (
+    reason === ENGINE_QUESTION_OPEN || reason === PLAN_APPROVAL_ASK_OPEN || reason === UNIT_BUILT_ASKED ||
+    reason === UNIT_BUILT_ENGINE_SPELLING || reason === TEAMS_WAIT_ASKED
+  ) {
     return authorityRemedy(reason, standing, asked, editingReply);
   }
   return (
@@ -999,26 +1082,37 @@ function isTrustedRecordTarget(
 
 // A write the person asks for while the plan waits, beside the build: a file
 // in the project, outside AI-DLC's own folders and reached through no symlink,
-// that the waiting plans do not name. A named folder covers what is under it,
-// and a bare file name covers that name anywhere. When the plans name no path,
-// only a document (Markdown or plain text) is beside the build.
+// that the waiting plans do not name. The project is the workspace and every
+// repo the person mapped elsewhere (insideProject's rule); a mapped repo's file
+// is spelled as the plans name it, `<repo>/<path>`, and its links are read from
+// that repo's folder. A named folder covers what is under it, and a bare file
+// name covers that name anywhere. When the plans name no path, only a document
+// (Markdown or plain text) is beside the build.
 const DOCUMENT_EXTENSIONS = new Set([".md", ".markdown", ".txt", ".rst", ".adoc"]);
 
 function isPlanWaitSideWrite(projectDir: string, target: string, planPaths: string[] | null): boolean {
+  let spelled: string;
   try {
     const projectLexical = resolve(projectDir);
     const targetAbs = resolve(target);
-    if (targetAbs === projectLexical || !isWithinDir(targetAbs, projectLexical)) return false;
-    if (
-      isWithinDir(targetAbs, resolve(dirname(spacesRoot(projectDir)))) ||
-      isWithinDir(targetAbs, resolve(projectLexical, harnessDir()))
-    ) return false;
-    assertNoSymlinkInChainOrThrow(realpathSync(projectLexical), relative(projectLexical, targetAbs));
+    const mapped = mappedRepoTarget(projectDir, targetAbs);
+    if (mapped !== null) {
+      assertNoSymlinkInChainOrThrow(realpathSync(mapped.root), relative(mapped.root, targetAbs));
+      spelled = mapped.spelled;
+    } else {
+      if (targetAbs === projectLexical || !isWithinDir(targetAbs, projectLexical)) return false;
+      if (
+        isWithinDir(targetAbs, resolve(dirname(spacesRoot(projectDir)))) ||
+        isWithinDir(targetAbs, resolve(projectLexical, harnessDir()))
+      ) return false;
+      assertNoSymlinkInChainOrThrow(realpathSync(projectLexical), relative(projectLexical, targetAbs));
+      spelled = relative(projectLexical, targetAbs).split(sep).join("/");
+    }
   } catch {
     return false;
   }
   if (planPaths === null || planPaths.length === 0) return DOCUMENT_EXTENSIONS.has(extname(target).toLowerCase());
-  return !plansNamePath(relative(resolve(projectDir), resolve(target)).split(sep).join("/"), planPaths);
+  return !plansNamePath(spelled, planPaths);
 }
 
 // A path into the project spelled another way than the project is (a Windows
@@ -1035,41 +1129,12 @@ function inProjectSpelling(projectDir: string, target: string): string {
   }
 }
 
-// A real path with any Windows 8.3 short name expanded: Bun's realpathSync
-// keeps the short name, realpathSync.native expands it. Where native cannot
-// answer (some volumes, such as a RAM disk), the realpathSync answer stands;
-// no test can make native fail.
-function expandedRealPath(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return realpathSync(path);
-  }
-}
-
-// A write outside the project is never the plan's business: the path as
-// written lies outside the project, and so does the real path of its deepest
-// existing ancestor, so a link from outside into the project counts as inside
-// (a dangling link resolves to nothing and counts as inside too).
+// A write outside the project is never the plan's business. The project is
+// the workspace and every repo the person mapped elsewhere (insideProject owns
+// that rule), so a build writing into a mapped repo waits for its plan as a
+// write into a repo inside the workspace does.
 function isOutsideProject(projectDir: string, target: string): boolean {
-  try {
-    const projectLexical = resolve(projectDir);
-    const projectReal = expandedRealPath(projectLexical);
-    const targetAbs = resolve(target);
-    if (isWithinDir(targetAbs, projectLexical) || isWithinDir(targetAbs, projectReal)) return false;
-    const suffix: string[] = [];
-    let cursor = targetAbs;
-    while (lstatSync(cursor, { throwIfNoEntry: false }) === undefined) {
-      const parent = dirname(cursor);
-      if (parent === cursor) return false;
-      suffix.unshift(basename(cursor));
-      cursor = parent;
-    }
-    const real = join(expandedRealPath(cursor), ...suffix);
-    return !isWithinDir(real, projectLexical) && !isWithinDir(real, projectReal);
-  } catch {
-    return false;
-  }
+  return !insideProject(projectDir, target);
 }
 
 // Whether the target's build is finished and `next` hands over its finish
@@ -1139,7 +1204,7 @@ function isRepliedPlanFileTarget(projectDir: string, target: string, editable: s
     if (!editable.some((file) => normalizeDriveLetter(resolve(file)) === normalizeDriveLetter(targetAbs))) return false;
     assertNoSymlinkInChainOrThrow(realpathSync(projectLexical), relative(projectLexical, targetAbs));
     const existing = lstatSync(targetAbs, { throwIfNoEntry: false });
-    return existing === undefined || (existing.isFile() && existing.nlink === 1);
+    return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(targetAbs, existing));
   } catch {
     return false;
   }
@@ -1211,7 +1276,7 @@ async function landingClashFilesOnly(projectDir: string, targets: string[], unit
       if (!files.has(inside.split(sep).join("/"))) return false;
       assertNoSymlinkInChainOrThrow(projectReal, inside);
       const existing = lstatSync(targetAbs, { throwIfNoEntry: false });
-      return existing === undefined || (existing.isFile() && existing.nlink === 1);
+      return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(targetAbs, existing));
     });
   } catch {
     return false;
@@ -1248,7 +1313,7 @@ function isStageRecordOutput(projectDir: string, target: string): boolean {
     }
     assertNoSymlinkInChainOrThrow(realpathSync(projectLexical), relative(projectLexical, targetAbs));
     const existing = lstatSync(targetAbs, { throwIfNoEntry: false });
-    return existing === undefined || (existing.isFile() && existing.nlink === 1);
+    return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(targetAbs, existing));
   } catch {
     return false;
   }
@@ -1267,23 +1332,25 @@ function isEngineTextTarget(projectDir: string, target: string): boolean {
       return false;
     }
     const existing = lstatSync(resolve(target), { throwIfNoEntry: false });
-    return existing === undefined || (existing.isFile() && existing.nlink === 1);
+    return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(resolve(target), existing));
   } catch {
     return false;
   }
 }
 
-// The project folder where the agent writes a person's request for `next
-// --request-file` (REQUEST_TEXT_DIR): a plain file directly inside it, the only
-// place the engine reads it, reached through no link. Writing it changes
+// A project folder where the agent writes a person's request for `next
+// --request-file` (REQUEST_TEXT_DIRS: this release's, or the one a chat that
+// loaded an earlier release's text names): a plain file directly inside it, the
+// only place the engine reads it, reached through no link. Writing it changes
 // nothing and builds nothing; the engine reads the file and removes it.
 function isRequestTextTarget(projectDir: string, target: string): boolean {
   try {
-    const folder = join(projectDir, REQUEST_TEXT_DIR);
-    if (normalizeDriveLetter(dirname(resolve(target))) !== normalizeDriveLetter(resolve(folder))) return false;
+    const folder = REQUEST_TEXT_DIRS.map((dir) => join(projectDir, dir))
+      .find((candidate) => normalizeDriveLetter(dirname(resolve(target))) === normalizeDriveLetter(resolve(candidate)));
+    if (folder === undefined) return false;
     if (!isTrustedRecordTarget(projectDir, target, folder)) return false;
     const existing = lstatSync(resolve(target), { throwIfNoEntry: false });
-    return existing === undefined || (existing.isFile() && existing.nlink === 1);
+    return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(resolve(target), existing));
   } catch {
     return false;
   }
@@ -1298,7 +1365,7 @@ function isComposerProposalTarget(projectDir: string, target: string): boolean {
     }
     assertNoSymlinkInChainOrThrow(realpathSync(projectLexical), relative(projectLexical, targetAbs));
     const existing = lstatSync(targetAbs, { throwIfNoEntry: false });
-    return existing === undefined || (existing.isFile() && existing.nlink === 1);
+    return existing === undefined || (existing.isFile() && singleOrSyncUploadLinked(targetAbs, existing));
   } catch {
     return false;
   }
@@ -1563,34 +1630,166 @@ function installedEngine(path: string): "launcher" | "executable" | null {
   return null;
 }
 
-// A file a command writes through an option or a second operand, which the
-// lexer does not place among the write targets: it is a write all the same.
-function writesThroughOption(name: string, args: readonly string[]): boolean {
-  if (name === "sort" || name === "git") {
-    return args.some((arg) => (name === "sort" && arg === "-o") || arg === "--output" || arg.startsWith("--output="));
+// One command's options of a kind. `long` pairs each option with the shortest
+// spelling that selects it: sort, file and git grep take a long option cut to
+// any prefix that names only it; ripgrep and git's own `--output` take the
+// whole name. `short` are its letters. `values` and `longValues` are the
+// command's other options that take a value, by short letter and by long
+// name, so a value is never read as an option (`rg --regexp --pre` searches
+// for the text `--pre`).
+interface OptionSpec {
+  long: [option: string, shortest: string][];
+  short: string;
+  values: string;
+  longValues: ReadonlySet<string>;
+}
+
+function optionGiven(options: OptionSpec, args: readonly string[]): boolean {
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    const arg = args[i];
+    if (arg.startsWith("--")) {
+      const spelled = arg.split("=", 1)[0];
+      if (options.long.some(([option, shortest]) => option.startsWith(spelled) && spelled.startsWith(shortest))) return true;
+      // Written apart from its value, the option takes the next word.
+      if (spelled === arg && options.longValues.has(arg)) i++;
+      continue;
+    }
+    if (!arg.startsWith("-")) continue;
+    for (let at = 1; at < arg.length; at++) {
+      if (options.short.includes(arg[at])) return true;
+      if (options.values.includes(arg[at])) {
+        // The value is the rest of this word, or the next word.
+        if (at === arg.length - 1) i++;
+        break;
+      }
+    }
   }
-  if (name === "uniq") return args.filter((arg) => !arg.startsWith("-")).length >= 2;
   return false;
 }
 
-function gitSubcommand(args: string[]): string | null {
+// The options through which a read command writes a file: sort's and git's
+// output file, and the compiled magic file `file -C` leaves beside its source.
+const SORT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "--batch-size", "--buffer-size", "--field-separator", "--files0-from", "--key",
+  "--parallel", "--random-source", "--sort", "--temporary-directory",
+]);
+const FILE_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "--exclude", "--exclude-quiet", "--files-from", "--magic-file", "--parameter", "--separator",
+]);
+const WRITING_OPTIONS = new Map<string, OptionSpec>([
+  ["sort", { long: [["--output", "--o"]], short: "o", values: "kSTt", longValues: SORT_VALUE_OPTIONS }],
+  ["file", { long: [["--compile", "--co"]], short: "C", values: "eFfmP", longValues: FILE_VALUE_OPTIONS }],
+  ["git", { long: [["--output", "--output"]], short: "", values: "", longValues: new Set() }],
+]);
+
+// A file a command writes through an option or a second operand, which the
+// lexer does not place among the write targets: it is a write all the same.
+function writesThroughOption(name: string, args: readonly string[]): boolean {
+  if (name === "uniq") return args.filter((arg) => !arg.startsWith("-")).length >= 2;
+  const options = WRITING_OPTIONS.get(name);
+  return options !== undefined && optionGiven(options, args);
+}
+
+// The options through which a read command starts another program: one the
+// command line names (ripgrep's preprocessor and hostname command, sort's
+// compression program) or one of the machine's decompressors (ripgrep and file
+// looking inside compressed files).
+const PROGRAM_STARTING_OPTIONS = new Map<string, OptionSpec>([
+  ["rg", {
+    long: [["--pre", "--pre"], ["--pre-glob", "--pre-glob"], ["--hostname-bin", "--hostname-bin"], ["--search-zip", "--search-zip"]],
+    short: "z",
+    values: RG_SHORT_VALUE_OPTIONS,
+    longValues: RG_VALUE_OPTIONS,
+  }],
+  ["sort", { long: [["--compress-program", "--co"]], short: "", values: "kSTto", longValues: SORT_VALUE_OPTIONS }],
+  ["file", {
+    long: [["--uncompress-noreport", "--uncompress"]],
+    short: "zZ",
+    values: "eFfmP",
+    longValues: FILE_VALUE_OPTIONS,
+  }],
+]);
+// git grep opens the files it finds in the program this option names.
+const GIT_GREP_PAGER: OptionSpec = {
+  long: [["--open-files-in-pager", "--op"]],
+  short: "O",
+  values: "efABCm",
+  longValues: new Set(["--after-context", "--before-context", "--context", "--max-count", "--max-depth", "--threads"]),
+};
+
+// The variables that hand a read command a program on its own command line:
+// ripgrep's config file (its lines are options, the preprocessor among them),
+// git's external diff program and the configuration that names one, and the
+// input preprocessor of the less that answers to `more` on macOS.
+const PROGRAM_STARTING_VARIABLES = new Map<string, RegExp>([
+  ["rg", /^RIPGREP_CONFIG_PATH$/i],
+  ["git", /^GIT_(?:EXTERNAL_DIFF|CONFIG_(?:COUNT|GLOBAL|SYSTEM|PARAMETERS))$/i],
+  ["more", /^LESS(?:OPEN|CLOSE)$/i],
+]);
+
+// The settings through which git starts a program for one of its read
+// subcommands: an external diff or a diff driver, a file-system monitor or a
+// hook, a content filter, a signature checker, or another config file, which
+// can name any of them. A pager is not among them: it never starts without a
+// terminal.
+const GIT_PROGRAM_SETTING =
+  /^(?:diff\.external|diff\..+\.(?:command|textconv)|core\.(?:fsmonitor|hookspath)|hook\..+\.command|filter\..+\.(?:clean|smudge|process)|include\.path|includeif\..+\.path|gpg\.(?:.+\.)?program)$/i;
+
+// One `-c` or `--config-env` setting (`name=value`, or `name=VARIABLE` whose
+// value is not on the line) that hands git a program. The monitor setting is
+// on, off or a program, and only the program counts.
+function gitSettingNamesProgram(setting: string, valueOnLine: boolean): boolean {
+  const equals = setting.indexOf("=");
+  const key = equals === -1 ? setting : setting.slice(0, equals);
+  if (!GIT_PROGRAM_SETTING.test(key)) return false;
+  const onOrOff = equals === -1 || /^(?:true|false|yes|no|on|off|1|0|)$/i.test(setting.slice(equals + 1));
+  return !(valueOnLine && key.toLowerCase() === "core.fsmonitor" && onOrOff);
+}
+
+// A read command that starts another program, through an option or through a
+// variable set on its command line, is not a read: the lexer sees nothing of
+// what that program does. For git this is one of its read subcommands handed a
+// program through configuration on the command line (`-c`, `--config-env` or
+// a variable), or `git grep` handed a pager; any other setting (`-c
+// core.quotePath=false`) is a read. What the person's own git configuration or
+// environment already names is theirs.
+function startsProgram(name: string, args: readonly string[], variables: readonly string[] = []): boolean {
+  const handed = PROGRAM_STARTING_VARIABLES.get(name);
+  const handedProgram = handed !== undefined && variables.some((variable) => handed.test(variable));
+  if (name === "git") {
+    const at = gitSubcommandIndex(args);
+    if (at === -1 || !READ_ONLY_GIT_SUBCOMMANDS.has(args[at])) return false;
+    const own = args.slice(0, at);
+    return handedProgram ||
+      own.some((arg, i) =>
+        (arg === "-c" && gitSettingNamesProgram(own[i + 1] ?? "", true)) ||
+        (arg === "--config-env" && gitSettingNamesProgram(own[i + 1] ?? "", false)) ||
+        (arg.startsWith("--config-env=") && gitSettingNamesProgram(arg.slice("--config-env=".length), false))
+      ) ||
+      (args[at] === "grep" && optionGiven(GIT_GREP_PAGER, args.slice(at + 1)));
+  }
+  const options = PROGRAM_STARTING_OPTIONS.get(name);
+  return handedProgram || (options !== undefined && optionGiven(options, args));
+}
+
+// Where git's subcommand sits among its arguments, after git's own options and
+// the values they take; -1 when the line names none.
+function gitSubcommandIndex(args: readonly string[]): number {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (["-C", "--git-dir", "--work-tree", "--namespace"].includes(arg)) {
+    if (["-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace"].includes(arg)) {
       i++;
       continue;
     }
-    if (
-      arg.startsWith("--git-dir=") ||
-      arg.startsWith("--work-tree=") ||
-      arg.startsWith("--namespace=")
-    ) {
-      continue;
-    }
     if (arg.startsWith("-")) continue;
-    return arg;
+    return i;
   }
-  return null;
+  return -1;
+}
+
+function gitSubcommand(args: readonly string[]): string | null {
+  const at = gitSubcommandIndex(args);
+  return at === -1 ? null : args[at];
 }
 
 // The native engine by name (`aidlc`, `aidlc.exe`) or, where the shell keeps
@@ -1629,7 +1828,11 @@ function installedEngineArgs(
       arg === "-r" || arg === "--require" || arg === "--preload" ||
       arg.startsWith("--require=") || arg.startsWith("--preload="))
   ) return null;
-  const scriptIndex = args[0] === "run" ? 1 : 0;
+  // A copy launch's two Bun options read as the launch without them, when the
+  // config file is the install's own: another file could preload code.
+  const options = bunLaunchOptionWords(args, 0);
+  if (options > 0 && !isTrustedToolFile(projectDir, cwd, args[0].slice("--config=".length))) return null;
+  const scriptIndex = options + (args[options] === "run" ? 1 : 0);
   const script = args[scriptIndex];
   if (!script || script.startsWith("-") || !isTrustedToolFile(projectDir, cwd, script)) return null;
   const stem = basename(isAbsolute(script) ? resolve(script) : resolve(cwd, script));
@@ -1647,10 +1850,14 @@ function isSelectedGuardRestartContinuation(
   marker: ActiveDirectiveMarker | null,
 ): boolean {
   const continuation = parseGuardRestartContinuationCommand(command, { harnessDir: harnessDir() });
-  // The source spelling names a script: it must be the installed tool itself.
-  const script = command.split(" ")[1] ?? "";
+  // The source spelling names a script: it must be the installed tool itself,
+  // and a copy launch's config file the install's own.
+  const words = command.split(" ");
+  const options = bunLaunchOptionWords(words, 1);
+  const script = words[1 + options] ?? "";
   if (
     continuation === null ||
+    (options > 0 && !isTrustedToolFile(projectDir, cwd, words[1].slice("--config=".length))) ||
     (command.startsWith("bun ") && !isTrustedToolFile(projectDir, cwd, script)) ||
     marker?.version !== 2 ||
     marker.kind !== "ask" ||
@@ -1824,7 +2031,9 @@ function lastStepAdmitsPersonsMoves(projectDir: string, jump: JumpCommand, finis
 // On finished work (`finished`, read as the human-turn hook reads it) their
 // words are kept beside the record, and personTurnStands reads them there: a
 // redo of Code Generation after work finished at it, which `next --stage`
-// leaves to this door, is theirs once they asked.
+// leaves to this door, is theirs once they asked. Their word from other work
+// counts here too (broughtHere): "go back to it" said in the chat of a team's
+// finished build, whose take then moved the chat onto the build it named.
 function jumpIsPersonsMove(
   projectDir: string,
   cwd: string,
@@ -1835,7 +2044,7 @@ function jumpIsPersonsMove(
   finished: boolean,
 ): boolean | EngineInvocation {
   if (typeof command === "string" && isSelectedGuardRestartContinuation(projectDir, cwd, command, state, marker)) return true;
-  if (!personTurnStands(projectDir, "plain", { requests: true })) return false;
+  if (!personTurnStands(projectDir, "plain", { requests: true, broughtHere: true })) return false;
   const last = lastStepAdmitsPersonsMoves(projectDir, jump, finished);
   return typeof last === "boolean" || runtimeHarnessName(projectDir) === "copilot" ? last : false;
 }
@@ -2050,10 +2259,9 @@ function shellInvocationNeedsApproval(
   if (dialect.powerShell && dialect.pathBoundWriter(name)) {
     return executable.toLowerCase() !== name || !unwrapped || !hasConcreteTargets;
   }
-  if (name === "sort" || name === "uniq") return writesThroughOption(name, invocation.args);
+  if (startsProgram(name, invocation.args) || writesThroughOption(name, invocation.args)) return true;
   if (READ_ONLY_SHELL_COMMANDS.has(name)) return false;
   if (name === "git") {
-    if (writesThroughOption(name, invocation.args)) return true;
     const subcommand = gitSubcommand(invocation.args);
     if (subcommand === "branch") {
       return !invocation.args.includes("--show-current");
@@ -2162,6 +2370,7 @@ async function mutationIntent(
       leadingDirectoryChange,
       shellCommandAltersExecutableResolution,
       shellCommandInvocationDetails,
+      shellCommandVariables,
       powerShellPathBoundWriter,
       heredocReading,
       shellPatchTargets,
@@ -2224,8 +2433,10 @@ async function mutationIntent(
     const dynamic =
       shellUsesDynamicEvaluation(analysed) ||
       shellCommandAltersExecutableResolution(analysed);
+    const handedProgram = shellCommandVariables(analysed).some(({ invocation, variables }) =>
+      startsProgram(normalizedCommandName(invocation.executable ?? invocation.name), invocation.args, variables));
     opaqueShell =
-      dynamic || unseen !== null ||
+      dynamic || unseen !== null || handedProgram ||
       invocations.some((invocation) =>
         !isPatchCall(invocation, from) &&
         shellInvocationNeedsApproval(projectDir, from, invocation, concreteTargets, analysed, dialect, context)
@@ -2273,13 +2484,15 @@ async function mutationIntent(
     }
     // An escaped operator (`\>`, `\&`) is read as the lexer decodes it, which
     // is not trusted here; a variable, substitution or backtick (`dynamic`) can
-    // hide a command or a write target, and a shell script run by name hides
-    // commands the lexer never sees.
+    // hide a command or a write target, and a shell script run by name, or a
+    // program a read command starts through an option or a variable on its
+    // line, hides commands the lexer never sees.
     readable = !dynamic && !/[^\S \t\n]/u.test(read) && !read.includes("\\\n") && !/\\[<>&|;]/.test(read) &&
-      !(powerShellHint && powerShellCommand === null) && !wildcardTargets && unseen === null &&
+      !(powerShellHint && powerShellCommand === null) && !wildcardTargets && unseen === null && !handedProgram &&
       !invocations.some((invocation) => {
         const program = normalizedCommandName(invocation.executable ?? invocation.name);
         return SHELL_INTERPRETERS.has(program) || writesThroughOption(program, invocation.args) ||
+          startsProgram(program, invocation.args) ||
           /\.(?:ps1|sh|bash|zsh|ksh|cmd|bat)$/.test(program) ||
           (INLINE_CODE_RUNTIMES.has(program) && invocation.args.some((arg) => INLINE_CODE_FLAGS.has(arg)));
       });
@@ -2462,6 +2675,8 @@ async function evaluate(
 ): Promise<number> {
   judgedStep = null;
   judgedNext = null;
+  teamsWaitSaid = null;
+  unitBuiltSaid = null;
   // Runtime integrity is not a fence and cannot be disabled with this hook.
   if (refuseRuntimeIntegrityViolation(parsed)) return 2;
   // Kept whatever this guard then decides, in a chat that joined no work too:
@@ -2893,11 +3108,68 @@ async function evaluate(
       besideTheBuild(projectDir, mutation, () => parkedBuildPlansNamedPaths(projectDir))
     ) return 0;
     rulesArriving = codeGenerationRulesArrivingReason(activeDirective, projectDir);
-    if (
+    // A pass on the person's turn leaves its row: the call, and their message and words.
+    const askedChange = (turn: AuditShardEvent, why: Record<string, string>): void => {
+      const command = toolName === "Bash" ? oneLine(String(toolInput.command ?? "")).trim() : "";
+      const target = guardedDispatch
+        ? `dispatch of ${subagentType}`
+        : toolName === "Bash"
+          ? command.length > 160 ? `${command.slice(0, 160)}...` : command
+          : mutation.targets.map((candidate) => relative(resolve(projectDir), resolve(candidate)).split(sep).join("/")).join(", ");
+      const session = validSessionId(typeof parsed.session_id === "string" ? parsed.session_id : undefined);
+      recordStandingTurnRow(projectDir, HOOK_NAME, "ASKED_CHANGE_ALLOWED", turn, {
+        Stage: GUARDED_STAGE, Tool: toolName, Target: target, ...why, ...(session ? { Session: session } : {}),
+      });
+    };
+    const builtUnit = await unitBuildPastCodeGeneration(state);
+    if (builtUnit !== null) {
+      // A Unit's build ends at Code Generation, so once that stage is approved
+      // it is past it: open only for its push, or finished (finished work's
+      // own rule above, walkEnded, holds it then). Open, what the person asks
+      // for runs (a change, a commit, their redo), their turn standing behind
+      // it with no decision since, or the message the agent named as asking
+      // for a change (the reply that approved the code, which that approval
+      // spends: the system install's rule). The agent's own change waits for
+      // their word; the refusal names that step with the messages that can
+      // stand behind it, or none.
+      const turn = mutation.engineRefused ? null : personsAskStands(projectDir) ?? requestedUnitChange(projectDir, builtUnit);
+      if (turn !== null) {
+        askedChange(turn, { Unit: builtUnit });
+        return 0;
+      }
+      rulesArriving = null;
+      // Nothing stands behind a change on an unattended run, so no step is named there.
+      if (!mutation.engineRefused && process.env.AIDLC_UNATTENDED !== "1") {
+        const step = requestMessageStep(projectDir, UNIT_CHANGE_OTHERWISE, "any",
+          `\`${aidlcDispatcherInvocation("log change")}\``, "make the change");
+        unitBuiltSaid = step === UNIT_CHANGE_OTHERWISE
+          ? null
+          : `${UNIT_BUILT_ASKED[0].toUpperCase()}${UNIT_BUILT_ASKED.slice(1)}. ${step}`;
+      }
+      authorityFailure = mutation.engineRefused ? UNIT_BUILT_ENGINE_SPELLING : UNIT_BUILT_ASKED;
+      verdict = { block: true, mentioned: [] };
+    } else if (
       activeDirective?.version !== 2 ||
       directiveStage !== GUARDED_STAGE
     ) {
-      authorityFailure = NO_CURRENT_DIRECTIVE;
+      // The lead's project waiting on the teams builds nothing here, and its
+      // step is the board, so `next` is no way on: what the person asks for
+      // runs on their turn, and the agent's own change waits for their word.
+      // A developer handoff is a build, and AI-DLC's own command in a spelling
+      // the reading refused or hid keeps the refusal whose `next` is right for it.
+      const wait = mutation.engineRefused || mutation.hidesEngine ? null : await leadWaitsHere(projectDir, state);
+      if (wait !== null) {
+        const turn = guardedDispatch ? null : personsAskStands(projectDir);
+        if (turn !== null) {
+          askedChange(turn, { Waiting: wait.field });
+          return 0;
+        }
+        rulesArriving = null;
+        teamsWaitSaid = wait.sentence;
+        authorityFailure = TEAMS_WAIT_ASKED;
+      } else {
+        authorityFailure = NO_CURRENT_DIRECTIVE;
+      }
       verdict = { block: true, mentioned: [] };
     } else if (rulesArriving !== null) {
       // The plan may be approved, but the run-stage that says how to build has
@@ -2907,9 +3179,11 @@ async function evaluate(
       const recordDir = docsRoot(projectDir);
       units = gatherApprovalEvidence(projectDir, knownUnits(projectDir, recordDir), setAside ?? undefined);
       if (guardedDispatch) {
+        const handed = briefHandedAtStart(projectDir) ? handedBriefTarget(projectDir, dispatchPrompt) : null;
         verdict = evaluatePlanApprovalDispatch(toolName, subagentType, dispatchPrompt, {
           currentStage: activeDirective.stage,
           units,
+          ...(handed !== null ? { handed: handed.unit } : {}),
         });
         // A directive that names no target (a step gone stale, a question, a
         // pause) carries no approval to a worker, so this is the same refusal
@@ -3209,8 +3483,9 @@ async function evaluate(
       // supplies a missing directive, target, or approval. Those refusals say
       // what they say with the fence on, so each names the step that ends it.
       if (authorityFailure && !swarmBatchOut) {
-        // The plan question is open: the same words as with the fence on.
-        const waiting = authorityFailure === PLAN_APPROVAL_ASK_OPEN;
+        // The plan or push question is open: the same words as with the fence on.
+        const waiting = authorityFailure === PLAN_APPROVAL_ASK_OPEN || authorityFailure === UNIT_BUILT_ASKED ||
+          authorityFailure === UNIT_BUILT_ENGINE_SPELLING || authorityFailure === TEAMS_WAIT_ASKED;
         return refuseExecutionIneligible(
           authorityRemedy(authorityFailure, standing, asked, editingReply, jumpWayOn), !waiting, !waiting,
           planRefusalReason(),

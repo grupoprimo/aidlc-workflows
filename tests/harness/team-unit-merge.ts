@@ -39,6 +39,7 @@ import {
   seededStateFile,
 } from "./fixtures.ts";
 import { FILE_ATTEMPT_ENV } from "../lib/file-retry.ts";
+import { isDraftStep } from "./team-build.ts";
 
 // Git 2.47 and later start `git maintenance run --auto` in the background
 // after a command writes objects, and from 2.54 that run repacks, deleting
@@ -157,7 +158,7 @@ export function runMergeTool(
 // pin - this is. Pin's own refusals are what this exercises.
 export function pushUnprojectedCandidate(checkout: string, unit: string): void {
   const stamp = JSON.parse(
-    readFileSync(join(checkout, "aidlc", ".aidlc-unit-scope.json"), "utf-8"),
+    readFileSync(join(checkout, "aidlc", ".aidlc-engine", "units", "claimed.json"), "utf-8"),
   ) as { claim_ref: string };
   const claimOid = git(checkout, ["ls-remote", "origin", stamp.claim_ref])
     .split(/\s+/)[0] ?? "";
@@ -592,6 +593,9 @@ export function prepareCandidate(
     /** The recorded Plan Approval answer line; the engine's recorder writes the
      *  chosen option with its letter by default. */
     answerLine?: string;
+    /** The plan's Testing Contract read the earlier way (over the raw section
+     *  text), as a plan approved before the update carries it. */
+    earlierContract?: boolean;
     /** Claim with the unit-end rhythm: one approval on the last stage, none per stage. */
     unitEnd?: boolean;
     /** Claim with the per-stage rhythm by name, as on a main whose own rhythm is unit-end. */
@@ -703,7 +707,7 @@ export function prepareCandidate(
   );
   // Its folder too when the stages leave Code Generation out (a case that skips it).
   mkdirSync(codeDir, { recursive: true });
-  const contract = resolveTestingPosture(checkout);
+  const contract = resolveTestingPosture(checkout, options.earlierContract ? "raw" : undefined);
   const plan =
     `# Code Generation Plan\n\n${renderTestingContract(contract)}\n` +
     "## Steps\n\n- [ ] Implement the Unit.\n";
@@ -1095,22 +1099,26 @@ export function gateAndLand(
 }
 
 export function nextDirective(projectDir: string): Record<string, unknown> {
-  const first = runMergeTool(ORCH, ["next"], projectDir);
-  expect(first.status, first.out).toBe(0);
-  let directive = JSON.parse(first.stdout) as Record<string, unknown>;
-  while (
-    directive.kind === "load-steering" &&
-    typeof directive.receipt === "string"
-  ) {
-    const continued = runMergeTool(
-      ORCH,
-      ["continue", directive.receipt],
-      projectDir,
-    );
-    expect(continued.status, continued.out).toBe(0);
-    directive = JSON.parse(continued.stdout) as Record<string, unknown>;
+  // The agent's draft of a commit message, said to nobody, before the question that ends in the commit: it leaves
+  // the message the file holds, and the next step is that question.
+  for (let drafted = false; ; drafted = true) {
+    const first = runMergeTool(ORCH, ["next"], projectDir);
+    expect(first.status, first.out).toBe(0);
+    let directive = JSON.parse(first.stdout) as Record<string, unknown>;
+    while (
+      directive.kind === "load-steering" &&
+      typeof directive.receipt === "string"
+    ) {
+      const continued = runMergeTool(
+        ORCH,
+        ["continue", directive.receipt],
+        projectDir,
+      );
+      expect(continued.status, continued.out).toBe(0);
+      directive = JSON.parse(continued.stdout) as Record<string, unknown>;
+    }
+    if (drafted || !isDraftStep(directive)) return directive;
   }
-  return directive;
 }
 
 /** The step after a landing the remote does not have yet is the offer to push
